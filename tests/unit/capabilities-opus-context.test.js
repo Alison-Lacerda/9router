@@ -32,6 +32,17 @@ describe("Claude Opus 1M context capabilities", () => {
     });
   }
 
+  it("resolves claude-opus-4-6-thinking to 1M context while keeping claude-budget format", () => {
+    expect(getCapabilitiesForModel("ag", "claude-opus-4-6-thinking")).toMatchObject({
+      contextWindow: 1000000,
+      maxOutput: 128000,
+      thinkingFormat: "claude-budget",
+      reasoning: true,
+      vision: true,
+      search: true,
+    });
+  });
+
   it("keeps the older Opus 4.5 at the standard 200k context", () => {
     expect(getCapabilitiesForModel("cc", "claude-opus-4-5-20251101").contextWindow).toBe(200000);
   });

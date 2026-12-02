@@ -27,8 +27,12 @@ function processSSEMessage(msg, state) {
     state.created = parsed.response?.created_at || state.created;
   } else if (eventType === "response.output_item.done") {
     state.items.set(parsed.output_index ?? 0, parsed.item);
-  } else if (eventType === "response.completed" || eventType === "response.done") {
-    state.status = "completed";
+  } else if (eventType === "response.completed" || eventType === "response.done" || eventType === "response.incomplete") {
+    // Trust the upstream terminal status: a "completed" event can carry
+    // response.status "incomplete" (cut short upstream), and a "response.incomplete"
+    // event says the same. Keep incomplete_details so callers can tell why.
+    state.status = parsed.response?.status || (eventType === "response.incomplete" ? "incomplete" : "completed");
+    state.incomplete_details = parsed.response?.incomplete_details || null;
     if (parsed.response?.usage) {
       state.usage.input_tokens = parsed.response.usage.input_tokens || 0;
       state.usage.output_tokens = parsed.response.usage.output_tokens || 0;
@@ -59,6 +63,7 @@ export async function convertResponsesStreamToJson(stream) {
     responseId: "",
     created: Math.floor(Date.now() / 1000),
     status: "in_progress",
+    incomplete_details: null,
     usage: { ...EMPTY_RESPONSE },
     items: new Map()
   };
@@ -98,6 +103,7 @@ export async function convertResponsesStreamToJson(stream) {
     created_at: state.created,
     status: state.status || "completed",
     output,
+    ...(state.incomplete_details ? { incomplete_details: state.incomplete_details } : {}),
     usage: state.usage
   };
 }

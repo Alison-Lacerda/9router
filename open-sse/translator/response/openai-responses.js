@@ -8,7 +8,8 @@ import { buildChunk } from "../concerns/chunk.js";
 import { buildUsage } from "../concerns/usage.js";
 import { fallbackToolCallId } from "../concerns/toolCall.js";
 import { reasoningDelta, extractReasoningText } from "../concerns/reasoning.js";
-import { ROLE, OPENAI_BLOCK, RESPONSES_ITEM, OPENAI_FINISH, MODEL_FALLBACK } from "../schema/index.js";
+import { responsesStatusToOpenAIFinish } from "../concerns/finishReason.js";
+import { ROLE, OPENAI_BLOCK, RESPONSES_ITEM, OPENAI_FINISH, RESPONSES_STATUS, MODEL_FALLBACK } from "../schema/index.js";
 
 /**
  * Translate OpenAI chunk to Responses API events
@@ -498,6 +499,12 @@ function flushEvents(state) {
 // currentToolCallId is intentionally sticky for the current turn so flush/completion
   // can still finalize as tool_calls even if the tool call was emitted before stream end.
 function computeFinishReason(state) {
+  // A terminal Responses status of "incomplete" means the turn was cut short
+  // upstream (e.g. max_output_tokens); surface the standard reason for the cut
+  // instead of "stop", so the client can tell it from a clean finish.
+  if (state.responseStatus === RESPONSES_STATUS.INCOMPLETE) {
+    return responsesStatusToOpenAIFinish(state.responseStatus, state.incompleteReason);
+  }
    return state.toolCallIndex > 0 || state.currentToolCallId
     ? OPENAI_FINISH.TOOL_CALLS
     : OPENAI_FINISH.STOP;
@@ -633,8 +640,8 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
     return null;
   }
 
-  // Response completed
-  if (eventType === "response.completed" || eventType === "response.done") {
+  // Response completed (or incomplete: same terminal frame, cut short upstream)
+  if (eventType === "response.completed" || eventType === "response.done" || eventType === "response.incomplete") {
     // Extract usage from response.completed event
     const responseUsage = data.response?.usage;
     if (responseUsage && typeof responseUsage === "object") {
@@ -646,6 +653,13 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
       
       state.usage = buildUsage({ promptTokens: inputTokens, completionTokens: outputTokens, totalTokens: inputTokens + outputTokens, cachedTokens: cacheReadTokens });
     }
+
+    // Record the upstream terminal status: a "completed" event can carry
+    // response.status "incomplete", and a "response.incomplete" event says the
+    // same. computeFinishReason maps it to the standard client finish_reason.
+    const terminalStatus = data.response?.status || (eventType === "response.incomplete" ? RESPONSES_STATUS.INCOMPLETE : null);
+    if (terminalStatus) state.responseStatus = terminalStatus;
+    if (data.response?.incomplete_details?.reason) state.incompleteReason = data.response.incomplete_details.reason;
     
     if (!state.finishReasonSent) {
       const finishReason = computeFinishReason(state);

@@ -1,6 +1,6 @@
 // Concern #6: finish_reason / stop_reason mapping.
 // One entry per direction; switch by special format, default handles common providers.
-import { OPENAI_FINISH, CLAUDE_STOP, GEMINI_FINISH } from "../schema/finishReasons.js";
+import { OPENAI_FINISH, CLAUDE_STOP, GEMINI_FINISH, RESPONSES_STATUS, RESPONSES_INCOMPLETE_REASON } from "../schema/finishReasons.js";
 
 // upstream finish/stop reason → OpenAI finish_reason
 export function toOpenAIFinish(reason, format) {
@@ -65,4 +65,18 @@ export function fromOpenAIFinish(reason, format) {
     default:
       return reason;
   }
+}
+
+// OpenAI Responses API terminal status -> OpenAI finish_reason (client-facing).
+// An "incomplete" response was cut short upstream; the client sees the standard
+// reason for the cut (length / content_filter) so it can tell it from a clean stop
+// instead of receiving finish_reason "stop" with empty content. Unknown statuses
+// fall back to "stop" - never leak a non-OpenAI value (e.g. "incomplete", "failed")
+// to an OpenAI-format client.
+export function responsesStatusToOpenAIFinish(status, incompleteReason) {
+  if (status === RESPONSES_STATUS.INCOMPLETE) {
+    if (incompleteReason === RESPONSES_INCOMPLETE_REASON.CONTENT_FILTER) return OPENAI_FINISH.CONTENT_FILTER;
+    return OPENAI_FINISH.LENGTH;
+  }
+  return OPENAI_FINISH.STOP;
 }

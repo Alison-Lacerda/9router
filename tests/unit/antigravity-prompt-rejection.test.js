@@ -11,6 +11,7 @@ vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
 const { AntigravityExecutor, isAntigravityPromptRejection, moveSystemInstructionToContents, ANTIGRAVITY_PROMPT_REJECTED_MESSAGE } = await import("../../open-sse/executors/antigravity.js");
 const { parseUpstreamError } = await import("../../open-sse/utils/error.js");
 const { checkFallbackError } = await import("../../open-sse/services/accountFallback.js");
+const { resetAntigravity429GuardForTests } = await import("../../open-sse/services/antigravity429Guard.js");
 
 // Exact upstream body from the failing request log.
 const BARE = JSON.stringify({ error: { code: 429, message: "Resource has been exhausted (e.g. check quota).", status: "RESOURCE_EXHAUSTED" } });
@@ -36,7 +37,10 @@ const bypassResponse = (status, body) => {
   return res;
 };
 
-beforeEach(() => fetchMock.mockReset());
+beforeEach(() => {
+  fetchMock.mockReset();
+  resetAntigravity429GuardForTests();
+});
 
 describe("isAntigravityPromptRejection", () => {
   it("matches the bare RESOURCE_EXHAUSTED body", () => {
@@ -112,13 +116,13 @@ describe("retry with the system prompt in the first user turn", () => {
   const ag = new AntigravityExecutor();
   const SYSTEM = "Follow the house rules.";
   const sentBody = (call) => JSON.parse(fetchMock.mock.calls[call][1].body);
-  const run = (generationConfig = {}, systemText = SYSTEM, log = undefined) => ag.execute({
+  const run = (generationConfig = {}, systemText = SYSTEM, log = undefined, userText = "hi") => ag.execute({
     model: "gemini-4-hydrogen",
     body: {
       model: "gemini-4-hydrogen-high",
       request: {
         systemInstruction: { role: "user", parts: [{ text: systemText }] },
-        contents: [{ role: "user", parts: [{ text: "hi" }] }],
+        contents: [{ role: "user", parts: [{ text: userText }] }],
         generationConfig,
       },
     },
@@ -256,8 +260,8 @@ describe("retry with the system prompt in the first user turn", () => {
 
   it("does not cache a prompt when the moved retry is also refused", async () => {
     fetchMock.mockImplementation(async () => response(429, BARE));
-    await run();
-    await run();
+    await run({}, SYSTEM, undefined, "hi 1");
+    await run({}, SYSTEM, undefined, "hi 2");
 
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
@@ -270,12 +274,12 @@ describe("retry with the system prompt in the first user turn", () => {
       .mockResolvedValueOnce(response(429, BARE))
       .mockResolvedValueOnce(ok());
 
-    await run();
-    const cachedRefused = await run();
+    await run({}, SYSTEM, undefined, "hi 1");
+    const cachedRefused = await run({}, SYSTEM, undefined, "hi 2");
     expect(cachedRefused.response.status).toBe(429);
     expect(fetchMock).toHaveBeenCalledTimes(3);
 
-    const retriedFresh = await run();
+    const retriedFresh = await run({}, SYSTEM, undefined, "hi 3");
     expect(retriedFresh.response.status).toBe(200);
     expect(fetchMock).toHaveBeenCalledTimes(5);
     expect(sentBody(3).request.systemInstruction.parts).toContainEqual({ text: SYSTEM });

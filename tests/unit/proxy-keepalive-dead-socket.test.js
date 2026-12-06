@@ -19,6 +19,7 @@ describe("undici keep-alive dead-socket protection & fresh-socket retry", () => 
   afterEach(() => {
     process.env = { ...savedEnv };
     vi.doUnmock("undici");
+    vi.doUnmock("../../open-sse/utils/proxyFetch.js");
   });
 
   it("keeps the existing 4s default, clamps keepAliveMaxTimeout, and honors FETCH_KEEPALIVE_TIMEOUT_MS", async () => {

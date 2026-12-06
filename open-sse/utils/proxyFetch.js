@@ -310,13 +310,11 @@ function resolveConnectionProxyUrl(targetUrl, proxyOptions) {
   return normalizeProxyUrl(proxyUrlRaw);
 }
 
-// ISP DPI (VN → api.anthropic.com) RSTs Node's default TLS ClientHello curve
-// list; a single curve rewrites the fingerprint enough to pass. Empirically:
-// default agent = ECONNRESET 100%, X25519 = through 100%.
-// Some FIPS/OIDC endpoints (e.g. AWS oidc.*.amazonaws.com) reject bare X25519
-// and require a NIST curve like prime256v1; fetchWithTlsFallback automatically
-// falls back to FALLBACK_TLS_ECDH_CURVE per host on TLS handshake failures.
-const TLS_ECDH_CURVE = process.env.NINEROUTER_TLS_ECDH_CURVE || "X25519";
+// Node 22 / OpenSSL 3.6 sends the PQ-hybrid X25519MLKEM768 group by default,
+// which some ISP DPI resets; classical groups pass, with NIST fallbacks for older servers.
+// Some FIPS/OIDC endpoints (e.g. AWS oidc.*.amazonaws.com) require prime256v1/secp384r1
+// explicitly; fetchWithTlsFallback falls back to FALLBACK_TLS_ECDH_CURVE per host on TLS handshake failures.
+const TLS_ECDH_CURVE = process.env.NINEROUTER_TLS_ECDH_CURVE || "X25519:P-256:P-384";
 const FALLBACK_TLS_ECDH_CURVE = "X25519:prime256v1:secp384r1";
 
 // autoSelectFamilyAttemptTimeout = happy eyeballs (RFC 8305): race both address

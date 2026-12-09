@@ -195,26 +195,122 @@ describe("undici keep-alive dead-socket protection & fresh-socket retry", () => 
     expect(fetchMock.mock.calls[0][1].dispatcher).toBe(freshDispatcher);
   });
 
-  it("BaseExecutor.execute sets forceFreshSocket=true when retrying after connect timeout or 502", async () => {
+  it("caps keep-alive on the proxy dispatcher and gives forceFreshSocket its own no-keep-alive dispatcher", async () => {
+    const created = [];
+    const fetchMock = vi.fn(async () => new Response("{}", { status: 200 }));
+    vi.doMock("undici", async () => {
+      const actual = await vi.importActual("undici");
+      class ProxyAgent extends actual.Agent {
+        constructor(opts) {
+          super({ keepAliveTimeout: opts.keepAliveTimeout, keepAliveMaxTimeout: opts.keepAliveMaxTimeout });
+          created.push(opts);
+        }
+      }
+      return { ...actual, ProxyAgent, fetch: fetchMock };
+    });
+    const mod = await import("../../open-sse/utils/proxyFetch.js");
+    mod.resetDirectDispatchersForTests();
+
+    const proxyOptions = { enabled: true, url: "http://127.0.0.1:8888" };
+    await mod.proxyAwareFetch("https://api.anthropic.com/v1/messages", { method: "POST", body: "{}" }, proxyOptions);
+    await mod.proxyAwareFetch("https://api.anthropic.com/v1/messages", { method: "POST", body: "{}" }, proxyOptions);
+    await mod.proxyAwareFetch("https://api.anthropic.com/v1/messages", { method: "POST", body: "{}" }, { ...proxyOptions, forceFreshSocket: true });
+
+    expect(created).toHaveLength(2);
+    expect(created[0].keepAliveTimeout).toBe(4_000);
+    expect(created[0].keepAliveMaxTimeout).toBe(4_000);
+    expect(created[1].keepAliveTimeout).toBe(1);
+    expect(created[1].keepAliveMaxTimeout).toBe(1);
+    expect(fetchMock.mock.calls[0][1].dispatcher).toBe(fetchMock.mock.calls[1][1].dispatcher);
+    expect(fetchMock.mock.calls[2][1].dispatcher).not.toBe(fetchMock.mock.calls[0][1].dispatcher);
+  });
+
+  it("replays once on a fresh tunnel when a proxied request dies on a stale socket", async () => {
+    const stale = Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" }) });
+    const fetchMock = vi.fn()
+      .mockRejectedValueOnce(stale)
+      .mockResolvedValueOnce(new Response("{}", { status: 200 }));
+    vi.doMock("undici", async () => {
+      const actual = await vi.importActual("undici");
+      class ProxyAgent extends actual.Agent {}
+      return { ...actual, ProxyAgent, fetch: fetchMock };
+    });
+
+    const { proxyAwareFetch, resetDirectDispatchersForTests } = await import("../../open-sse/utils/proxyFetch.js");
+    resetDirectDispatchersForTests();
+
+    const res = await proxyAwareFetch(
+      "https://api.anthropic.com/v1/messages",
+      { method: "POST", body: "{}" },
+      { enabled: true, url: "http://127.0.0.1:8888", strictProxy: true }
+    );
+
+    expect(res.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][1].dispatcher).not.toBe(fetchMock.mock.calls[0][1].dispatcher);
+  });
+
+  it("keeps the fallback TLS curve when retrying a stale proxy tunnel", async () => {
+    delete process.env.NINEROUTER_TLS_ECDH_CURVE;
+    const created = [];
+    const handshake = Object.assign(new TypeError("fetch failed"), {
+      cause: { code: "ERR_SSL_SSLV3_ALERT_HANDSHAKE_FAILURE" },
+    });
+    const stale = Object.assign(new TypeError("fetch failed"), {
+      cause: { code: "UND_ERR_SOCKET" },
+    });
+    const fetchMock = vi.fn()
+      .mockRejectedValueOnce(handshake)
+      .mockRejectedValueOnce(stale)
+      .mockResolvedValueOnce(new Response("{}", { status: 200 }));
+    vi.doMock("undici", async () => {
+      const actual = await vi.importActual("undici");
+      class ProxyAgent extends actual.Agent {
+        constructor(options) {
+          super({ keepAliveTimeout: options.keepAliveTimeout, keepAliveMaxTimeout: options.keepAliveMaxTimeout });
+          created.push({ curve: options.requestTls.ecdhCurve, timeout: options.keepAliveTimeout });
+        }
+      }
+      return { ...actual, ProxyAgent, fetch: fetchMock };
+    });
+
+    const { proxyAwareFetch, resetDirectDispatchersForTests } = await import("../../open-sse/utils/proxyFetch.js");
+    resetDirectDispatchersForTests();
+    const response = await proxyAwareFetch(
+      "https://oidc.us-east-1.amazonaws.com/client/register",
+      { method: "POST", body: "{}" },
+      { enabled: true, url: "http://127.0.0.1:8888", strictProxy: true }
+    );
+
+    expect(response.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(created.map(({ timeout }) => timeout)).toEqual([4_000, 4_000, 1]);
+    const fallbackCurve = "X25519:prime256v1:secp384r1";
+    expect(created[0].curve).not.toBe(fallbackCurve);
+    expect(created.slice(1).map(({ curve }) => curve)).toEqual([fallbackCurve, fallbackCurve]);
+  });
+
+  it("BaseExecutor.execute uses a fresh dispatcher when retrying after a connect timeout", async () => {
     const fetchMock = vi.fn();
-    vi.doMock("../../open-sse/utils/proxyFetch.js", () => ({ proxyAwareFetch: (...args) => fetchMock(...args) }));
+    vi.doMock("undici", async () => {
+      const actual = await vi.importActual("undici");
+      return { ...actual, fetch: fetchMock };
+    });
 
     const { BaseExecutor } = await import("../../open-sse/executors/base.js");
+    const { getDirectDispatcher, getFreshRetryDispatcher } = await import("../../open-sse/utils/proxyFetch.js");
     const ex = new BaseExecutor("nvidia", {
-      baseUrl: "https://integrate.api.nvidia.com/v1/chat/completions",
-      timeoutMs: 15,
+      baseUrl: "https://example.com/v1/chat/completions",
+      timeoutMs: 100,
       retry: { 502: { attempts: 2, delayMs: 0 } },
     });
 
     fetchMock
       .mockImplementationOnce((_url, opts) => new Promise((_resolve, reject) => {
-        opts.signal.addEventListener("abort", () => {
-          const err = new Error("fetch connect timeout");
-          err.name = "AbortError";
-          reject(err);
-        });
+        if (opts.signal.aborted) reject(opts.signal.reason);
+        else opts.signal.addEventListener("abort", () => reject(opts.signal.reason), { once: true });
       }))
-      .mockResolvedValueOnce({ status: 200, headers: { get: () => "application/json" } });
+      .mockResolvedValueOnce(new Response("{}", { status: 200 }));
 
     const out = await ex.execute({
       model: "deepseek-ai/deepseek-v4-flash",
@@ -225,8 +321,8 @@ describe("undici keep-alive dead-socket protection & fresh-socket retry", () => 
 
     expect(out.response.status).toBe(200);
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(fetchMock.mock.calls[0][2]).toBeNull();
-    expect(fetchMock.mock.calls[1][2]).toEqual({ forceFreshSocket: true });
+    expect(fetchMock.mock.calls[0][1].dispatcher).toBe(await getDirectDispatcher(false));
+    expect(fetchMock.mock.calls[1][1].dispatcher).toBe(await getFreshRetryDispatcher(false));
   });
 
   it("DefaultExecutor.transformRequest strips stream_options on non-streaming calls without mutating input body", async () => {

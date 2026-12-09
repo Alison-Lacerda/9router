@@ -55,6 +55,7 @@ export default {
     { id: "gemini-3-pro-image", name: "Gemini 3 Pro Image (Nano Banana Pro)", params: [], kind: "image" },
     { id: "gemini-3.5-flash-lite", name: "Gemini 3.5 Flash Lite", params: ["language","prompt"], kind: "stt" },
     { id: "gemini-3.6-flash", name: "Gemini 3.6 Flash", params: ["language","prompt"], kind: "stt" },
+    { id: "gemini-3.5-transcribe-live", name: "Gemini 3.5 Transcribe Live", params: ["setup_timeout_ms","turn_timeout_ms"], kind: "stt", transport: "gemini-live" },
     { id: "gemini-3.1-flash-tts-preview", name: "Gemini 3.1 Flash TTS", kind: "tts" },
     { id: "embedding-001", name: "Embedding 001", dimensions: 768, kind: "embedding" },
   ],

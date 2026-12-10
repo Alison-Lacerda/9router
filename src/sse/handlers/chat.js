@@ -146,13 +146,15 @@ export async function handleChat(request, clientRawRequest = null) {
       body,
       models: guardModels,
       handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+        (b, m, signal) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, signal),
         adapterAdded
       ),
       log,
       comboName: modelStr,
       comboStrategy,
       comboStickyLimit,
+      firstResponseTimeoutMs: comboCfg.firstResponseTimeoutMs,
+      requestSignal: request?.signal,
       sessionId,
       smartPolicy: comboCfg.smartPolicy || "smart",
       sessionSticky: comboCfg.sessionSticky !== false,
@@ -178,12 +180,13 @@ export async function handleChat(request, clientRawRequest = null) {
       body,
       models: soloAugmented,
       handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+        (b, m, signal) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, signal),
         adapterAdded
       ),
       log,
       comboName: modelStr,
-      comboStrategy: getActiveAdapterStrategy(requiredCapabilities, settings)
+      comboStrategy: getActiveAdapterStrategy(requiredCapabilities, settings),
+      requestSignal: request?.signal,
     });
   }
 
@@ -193,7 +196,8 @@ export async function handleChat(request, clientRawRequest = null) {
 /**
  * Handle single model chat request
  */
-async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null) {
+async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null, requestSignal) {
+  requestSignal?.throwIfAborted();
   const modelInfo = await getModelInfo(modelStr);
 
   // If provider is null, this might be a combo name - check and handle
@@ -224,7 +228,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
               const { tools, tool_choice, ...cleanBody } = clientRawRequest.body || {};
               cleanRawReq = { ...clientRawRequest, body: cleanBody };
             }
-            return handleSingleModelChat(b, m, cleanRawReq, request, apiKey);
+            return handleSingleModelChat(b, m, cleanRawReq, request, apiKey, null, requestSignal);
           },
           log,
           comboName: modelStr,
@@ -242,13 +246,15 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         body,
         models: guardModels,
         handleSingleModel: withCapacityAdapterStripping(
-          (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey),
+          (b, m, signal) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, signal),
           adapterAdded
         ),
         log,
         comboName: modelStr,
         comboStrategy,
         comboStickyLimit,
+        firstResponseTimeoutMs: comboCfg.firstResponseTimeoutMs,
+        requestSignal,
         sessionId: nestedSessionId,
         smartPolicy: comboCfg.smartPolicy || "smart",
         sessionSticky: comboCfg.sessionSticky !== false,
@@ -281,6 +287,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   let lastHeaders = null;
 
   while (true) {
+    requestSignal?.throwIfAborted();
     const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
 
     // All accounts unavailable
@@ -300,6 +307,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     }
 
     // Account selection shown in the unified "▶" line (acc:...)
+    requestSignal?.throwIfAborted();
     const refreshedCredentials = await checkAndRefreshToken(provider, credentials);
 
     // Ensure real project ID is available for providers that need it (P0 fix: cold miss)
@@ -324,6 +332,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       connectionId: credentials.connectionId,
       userAgent,
       apiKey,
+      requestSignal,
       ccFilterNaming: !!chatSettings.ccFilterNaming,
       rtkEnabled: !!chatSettings.rtkEnabled,
       headroomEnabled: !!chatSettings.headroomEnabled,
@@ -362,6 +371,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       }
     });
 
+    if (requestSignal?.aborted) {
+      result.response?.body?.cancel().catch(() => {});
+      requestSignal.throwIfAborted();
+    }
     if (result.success) return result.response;
 
     // A request-scoped Claude failure (model-level 429, entitlement refusal,

@@ -149,7 +149,7 @@ export function isNoRetryFinish(finishReason) {
 // possibly-valid slow stream). Returns the decision, the buffered head bytes, the live reader,
 // and — if the deadline fired mid-read — the still-pending read() (`pendingRead`) so the caller
 // can resume from it WITHOUT abandoning the chunk it will deliver.
-export async function peekStreamForContent(body, { deadlineMs = EMPTY_PEEK_DEADLINE_MS } = {}) {
+export async function peekStreamForContent(body, { deadlineMs = EMPTY_PEEK_DEADLINE_MS, stopOnNoRetry = false } = {}) {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   const headChunks = [];
@@ -192,6 +192,9 @@ export async function peekStreamForContent(body, { deadlineMs = EMPTY_PEEK_DEADL
     textBuf = state.pending; // only the not-yet-complete line carries over
     if (state.sawContent) {
       return settle({ outcome: "content", timedOut: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason });
+    }
+    if (stopOnNoRetry && isNoRetryFinish(state.finishReason)) {
+      return settle({ outcome: "empty", timedOut: false, head: headChunks, reader, pendingRead: null, finishReason: state.finishReason });
     }
   }
 }

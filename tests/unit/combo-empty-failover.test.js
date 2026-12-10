@@ -42,6 +42,89 @@ const DONE = `data: [DONE]\n\n`;
 const FILTER_STOP = `data: {"id":"x","choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}\n\n`;
 const REASONING = `data: {"id":"x","choices":[{"index":0,"delta":{"reasoning_content":"thinking..."},"finish_reason":null}]}\n\n`;
 
+describe("combo first response deadline", () => {
+  const models = ["gcli/grok-4.7", "openai/backup"];
+  const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+  const sse = (body) => new Response(body, { headers: { "Content-Type": "text/event-stream" } });
+  const fallback = () => sse(sseStream([CONTENT, EMPTY_STOP, DONE]));
+
+  async function run(handleSingleModel, options = {}) {
+    const { handleComboChat } = await import("../../open-sse/services/combo.js");
+    return handleComboChat({
+      body: { messages: [{ role: "user", content: "hi" }] },
+      models,
+      handleSingleModel,
+      log,
+      comboStrategy: "fallback",
+      firstResponseTimeoutMs: 25,
+      ...options,
+    });
+  }
+
+  it("aborts a candidate that has not sent headers and calls the next model", async () => {
+    let aborted = false;
+    const handleSingleModel = vi.fn(async (_body, model, signal) => {
+      if (model === models[1]) return fallback();
+      return new Promise((resolve) => {
+        signal?.addEventListener("abort", () => { aborted = true; }, { once: true });
+        setTimeout(() => resolve(fallback()), 100);
+      });
+    });
+    const response = await run(handleSingleModel);
+    expect(aborted).toBe(true);
+    expect(handleSingleModel.mock.calls.map(([, model]) => model)).toEqual(models);
+    expect(await response.text()).toContain('"content":"OK"');
+  });
+
+  it("cancels a stream stuck on reasoning and serves the next model", async () => {
+    const cancel = vi.fn();
+    let closeTimer;
+    const stuck = sse(new ReadableStream({
+      start(controller) {
+        controller.enqueue(enc.encode(ROLE + REASONING));
+        closeTimer = setTimeout(() => {
+          controller.enqueue(enc.encode(CONTENT + DONE));
+          controller.close();
+        }, 100);
+      },
+      cancel() {
+        clearTimeout(closeTimer);
+        cancel();
+      },
+    }));
+    const handleSingleModel = vi.fn(async (_body, model) => model === models[0] ? stuck : fallback());
+    const response = await run(handleSingleModel);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(handleSingleModel.mock.calls.map(([, model]) => model)).toEqual(models);
+    expect(await response.text()).not.toContain("thinking...");
+  });
+
+  it("keeps the chosen stream after text even if later chunks take longer", async () => {
+    const handleSingleModel = vi.fn(async () => sse(sseStream([CONTENT, EMPTY_STOP, DONE], [0, 80])));
+    const response = await run(handleSingleModel);
+    expect(await response.text()).toBe(CONTENT + EMPTY_STOP + DONE);
+    expect(handleSingleModel).toHaveBeenCalledOnce();
+  });
+
+  it("does not retry a content filter even when the provider delays closing", async () => {
+    const handleSingleModel = vi.fn(async () => sse(sseStream([FILTER_STOP, DONE], [0, 80])));
+    const response = await run(handleSingleModel);
+    expect(await response.text()).toBe(FILTER_STOP + DONE);
+    expect(handleSingleModel).toHaveBeenCalledOnce();
+  });
+
+  it("allows the last model to take longer than the budget", async () => {
+    const handleSingleModel = vi.fn(async (_body, model) => {
+      if (model === models[0]) return sse(sseStream([EMPTY_STOP, DONE]));
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      return fallback();
+    });
+    const response = await run(handleSingleModel);
+    expect(await response.text()).toContain('"content":"OK"');
+    expect(handleSingleModel.mock.calls.map(([, model]) => model)).toEqual(models);
+  });
+});
+
 describe("deltaHasClientContent", () => {
   it("role-only delta is NOT content", () => expect(deltaHasClientContent({ role: "assistant" })).toBe(false));
   it("empty string content is NOT content", () => expect(deltaHasClientContent({ content: "" })).toBe(false));

@@ -19,16 +19,30 @@ import {
 // Peek a 2xx combo response for real content. Returns null for non-SSE responses (leave
 // them untouched). For SSE, returns { outcome: "content"|"empty", finishReason, response }
 // where `response` is a faithful replay of the original stream (head buffer + live reader).
-async function peekComboResponse(result, log) {
+async function peekComboResponse(result, options) {
   const ct = (result.headers.get("content-type") || "").toLowerCase();
   if (!result.body || !ct.includes("text/event-stream")) return null;
-  const peeked = await peekStreamForContent(result.body);
+  const peeked = await peekStreamForContent(result.body, options);
   const response = new Response(reconstructStream(peeked.head, peeked.reader, peeked.pendingRead), {
     status: result.status,
     statusText: result.statusText,
     headers: result.headers,
   });
   return { outcome: peeked.outcome, finishReason: peeked.finishReason, timedOut: peeked.timedOut, response };
+}
+
+// Bound the wait before an HTTP response exists. A leaf that finishes after
+// losing the race may still hand back a response, so close its body.
+async function waitForComboResponse(response, timeoutMs) {
+  let timer;
+  const deadline = new Promise((resolve) => { timer = setTimeout(resolve, timeoutMs, null); });
+  try {
+    const result = await Promise.race([response, deadline]);
+    if (!result) response.then((late) => late.body?.cancel()).catch(() => {});
+    return result;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // Hard capabilities = input modalities; missing one drops request data (e.g. image
@@ -339,7 +353,7 @@ export function isZeroContentResponse(data) {
  * @param {Object} options
  * @param {Object} options.body - Request body
  * @param {string[]} options.models - Array of model strings to try
- * @param {Function} options.handleSingleModel - Function to handle single model: (body, modelStr) => Promise<Response>
+ * @param {Function} options.handleSingleModel - Function to handle a model: (body, modelStr, signal) => Promise<Response>
  * @param {Object} options.log - Logger object
  * @param {string} [options.comboName] - Name of the combo (for round-robin tracking)
  * @param {string} [options.comboStrategy] - Strategy: "fallback", "round-robin", or "smart"
@@ -350,6 +364,8 @@ export function isZeroContentResponse(data) {
  * @param {boolean} [options.sessionSticky=true] - Keep chosen model across session requests to retain prompt cache
  * @param {number} [options.confidenceThreshold=0.8] - Minimum confidence required for model switch (0-1)
  * @param {Function|null} [options.resolveSmartChoice=null] - Smart router resolver callback: (body, models) => Promise<{ choice, probabilities, confidence } | null>
+ * @param {number} [options.firstResponseTimeoutMs] - Optional time budget per candidate while a fallback remains
+ * @param {AbortSignal} [options.requestSignal] - Cancellation from the enclosing request or combo
  * @returns {Promise<Response>}
  */
 export async function handleComboChat({
@@ -366,6 +382,8 @@ export async function handleComboChat({
   sessionSticky = true,
   confidenceThreshold = 0.8,
   resolveSmartChoice = null,
+  firstResponseTimeoutMs,
+  requestSignal,
 }) {
   let rotatedModels = models;
   let activeStickyModel = null;
@@ -470,20 +488,38 @@ export async function handleComboChat({
   let requestScopedResult = null;
 
   for (let i = 0; i < rotatedModels.length; i++) {
+    requestSignal?.throwIfAborted();
     const modelStr = rotatedModels[i];
+    const isLastModel = i === rotatedModels.length - 1;
+    const bounded = !isLastModel && Number.isInteger(firstResponseTimeoutMs)
+      && firstResponseTimeoutMs > 0 && firstResponseTimeoutMs <= 0x7fffffff;
+    const attempt = bounded ? new AbortController() : null;
+    const signal = attempt && requestSignal
+      ? AbortSignal.any([attempt.signal, requestSignal])
+      : attempt?.signal ?? requestSignal;
     log.info("COMBO", `Trying model ${i + 1}/${rotatedModels.length}: ${modelStr}`);
 
     try {
-      const result = await handleSingleModel(body, modelStr);
-      
+      const startedAt = performance.now();
+      // A timed-out handler may still be unwinding when the next candidate starts.
+      const result = bounded
+        ? await waitForComboResponse(
+            Promise.resolve().then(() => handleSingleModel(structuredClone(body), modelStr, signal)),
+            firstResponseTimeoutMs,
+          )
+        : await handleSingleModel(body, modelStr, signal);
+
       // Success (2xx). A 2xx is necessary but NOT sufficient: Gemini aborts (e.g.
       // MALFORMED_FUNCTION_CALL) still return 200 and stream empty content, which would
       // otherwise be delivered as a successful empty answer with no failover.
       // Peek the stream for real content before committing to this candidate.
-      if (result.ok) {
-        let peeked = null;
+      let peeked = null;
+      if (result?.ok) {
         try {
-          peeked = await peekComboResponse(result, log);
+          const remainingMs = firstResponseTimeoutMs - (performance.now() - startedAt);
+          peeked = await peekComboResponse(result, bounded
+            ? { deadlineMs: Math.max(1, remainingMs), stopOnNoRetry: true }
+            : undefined);
         } catch (peekErr) {
           // peekStreamForContent is written not to throw; if reconstruction/Response
           // construction ever does, result.body is already locked by getReader() and can no
@@ -495,11 +531,24 @@ export async function handleComboChat({
             headers: { "Content-Type": "text/event-stream" },
           });
         }
+      }
 
+      if (bounded && (!result || peeked?.timedOut)) {
+        attempt.abort();
+        peeked?.response.body?.cancel().catch(() => {});
+        if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
+          clearStickyComboSession(comboName, sessionId);
+        }
+        lastError = "Model did not start a response before the combo deadline";
+        if (!lastStatus) lastStatus = 504;
+        log.warn("COMBO", `Model ${modelStr} exceeded the ${firstResponseTimeoutMs}ms first-response deadline, trying next`);
+        continue;
+      }
+
+      if (result.ok) {
         if (!peeked) {
           // Non-streaming (or non-SSE) response — not this peek's job. The zero-content
           // JSON check still applies on a non-final seat.
-          const isLastModel = i === rotatedModels.length - 1;
           if (!isLastModel) {
             const contentType = result.headers?.get?.("content-type") || "";
             if (contentType.includes("application/json")) {
@@ -533,8 +582,7 @@ export async function handleComboChat({
         // empty class (content filter) or the last candidate — in which case return the
         // (empty) response as-is, preserving prior behaviour rather than manufacturing a 5xx.
         const reasonLabel = peeked.finishReason || "no-content";
-        const isLast = i === rotatedModels.length - 1;
-        if (isNoRetryFinish(peeked.finishReason) || isLast) {
+        if (isNoRetryFinish(peeked.finishReason) || isLastModel) {
           log.warn("COMBO", `Model ${modelStr} returned empty (${reasonLabel}) — ${isNoRetryFinish(peeked.finishReason) ? "no-retry class" : "last candidate"}, returning as-is`);
           return peeked.response;
         }
@@ -623,6 +671,7 @@ export async function handleComboChat({
       if (!lastStatus) lastStatus = result.status;
       log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
     } catch (error) {
+      requestSignal?.throwIfAborted();
       // Catch unexpected exceptions to ensure fallback continues
       if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
         clearStickyComboSession(comboName, sessionId);
